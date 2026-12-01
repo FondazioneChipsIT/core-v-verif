@@ -9,13 +9,19 @@
 //                                                                                                                     //
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-// FOR NOW ZAAMO INSTRUCTIONS USE NORMAL LOAD/STORE IN CV32E40PX!!
+// ----- VERY IMPORTANT -----
+// This testcase can be ran using two different top wrappers (see the QUICK USAGE TIP at the beginning of the top wrappers):
+// - when using "cv32e40px_top_default.sv" the obi_atop_resolver IS NOT instanciated, which means that
+//   the read/write phases of Zaamo instructions are treated as normal load/store operations;
+// - when using "cv32e40px_top_zalrsc.sv" the obi_atop_resolver IS instanciated, which means that
+//   the read/write phases of Zaamo instructions are remapped as LR/SC operations.
+// --------------------------
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 
-// --- GLOBAL VARIABLES ---
+// ----- GLOBAL VARIABLES -----
 // OPCODE & EXECUTION PIPELINE
 volatile int32_t memory_data_swap, memory_data_add, memory_data_and, memory_data_or, memory_data_xor, memory_data_max, memory_data_min;
 volatile uint32_t memory_data_maxu, memory_data_minu;
@@ -26,6 +32,7 @@ volatile uint32_t memory_data_maxu_pol, memory_data_minu_pol;
 
 // REGISTER-SPECIFIC EDGE CASES
 volatile int32_t mem_rs2_x0, mem_rd_rs2, mem_rd_rs1, mem_all_alias; // mem_rd_x0
+// ----------------------------
 
 int main(int argc, char *argv[])
 {
@@ -302,22 +309,6 @@ int main(int argc, char *argv[])
         test_failed = 1;
     }
 
-    ////////////////////////////////////////
-    //                                    //
-    //  ORDERING BITS (aq & rl) COVERAGE  //
-    //                                    //
-    ////////////////////////////////////////
-
-    // TODO --> needs lr.w and sc.w implementation
-
-    //////////////////////////////////////////
-    //                                      //
-    //  CONCURRENCY & MULTY-HART COHERENCY  //
-    //                                      //
-    //////////////////////////////////////////
-
-    // TODO --> needs lr.w and sc.w implementation
-    
     ////////////////////////////
     //                        //
     //  ADDRESS MISALIGNMENT  //
@@ -718,14 +709,6 @@ int main(int argc, char *argv[])
         printf("Actual:   original_val=%ld, memory_data=0x%08lX\n", (long)shared_all, (long)mem_all_alias);
         test_failed = 1;
     }
-
-    ////////////////////////////
-    //                        //
-    //  INTERRUPT ROBUSTNESS  //
-    //                        //
-    ////////////////////////////
-
-    // TODO?
     
     ///////////////////////////
     //                       //
