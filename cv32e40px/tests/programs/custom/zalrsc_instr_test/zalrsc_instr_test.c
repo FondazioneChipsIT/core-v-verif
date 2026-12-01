@@ -9,10 +9,11 @@
 //                                                                                                                         //
 /////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////////
 
-// --- VERY IMPORTANT ---
-// this test MUST be ran using the top wrapper cv32e40px_top_zalrsc.sv,
+// ----- VERY IMPORTANT -----
+// This test MUST be ran using the top wrapper cv32e40px_top_zalrsc.sv,
 // where 1 core cv32e40px and 1 obi_atop_resolver are instanciated
 // (see the QUICK USAGE TIP at the beginning of the top wrapper).
+// --------------------------
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,6 +23,13 @@
 volatile int32_t mem_w_lrsc __attribute__((aligned(4)));
 volatile int32_t mem_w_a __attribute__((aligned(4)));
 volatile int32_t mem_w_b __attribute__((aligned(4)));
+
+// Global variables for register-specific edge cases
+volatile int32_t mem_rs2_x0 __attribute__((aligned(4)));
+volatile int32_t mem_rd_rs2 __attribute__((aligned(4)));
+volatile int32_t mem_rd_rs1_lr __attribute__((aligned(4)));
+volatile int32_t mem_rd_rs1_sc __attribute__((aligned(4)));
+volatile int32_t mem_all_alias __attribute__((aligned(4)));
 
 int main(int argc, char *argv[])
 {
@@ -256,12 +264,310 @@ int main(int argc, char *argv[])
         test_failed = 1;
     }
 
-    // --- Final Result Report ---
+    ////////////////////////////
+    //                        //
+    //  ADDRESS MISALIGNMENT  //
+    //                        //
+    ////////////////////////////
+
+    printf("\n===== ADDRESS MISALIGNMENT =====\n");
+
+    // --- 8) TEST LR.W (MISALIGNED) ---
+    //
+    // Syntax: lr.w rd, (rs1)
+    //
+    // Description:
+    // According to the RISC-V Zalrsc specification, LR.W requires natural word alignment (4 bytes).
+    // Executing lr.w on a non-word-aligned address must raise a Load Address Misaligned exception
+    // (mcause = 4) without completing the load or registering a reservation.
+
+    volatile uint32_t misaligned_buffer[2] __attribute__((aligned(4))) = {0, 0};
+    // Craft a misaligned address by adding a 1-byte offset
+    uint32_t *misaligned_addr = (uint32_t *)((uint8_t *)misaligned_buffer + 1);
+
+    uint32_t old_mtvec;
+    uint32_t actual_cause = 0xFFFFFFFFU; // sentinel value
+    uint32_t trap_taken   = 0U;
+    uint32_t handler_addr;
+
+    __asm__ volatile (
+        "la   %[h_addr], 1f\n\t"               // 1. compute the address of local handler
+        "andi %[h_addr], %[h_addr], -4\n\t"    // 2. force MODE = 00 (direct mode)
+        "csrr %[old_vec], mtvec\n\t"           // 3. save old mtvec
+        "csrw mtvec, %[h_addr]\n\t"            // 4. set new mtvec (will not be truncated)
+
+        "lr.w zero, (%[addr])\n\t"             // 5. misaligned lr.w (MUST generate trap, mcause = 4)
+        "j 2f\n\t"                             // 6. skip handler if NOT trap
+
+        ".balign 256\n\t"                      // <-- needed hardware alignment
+        "1:\n\t"                               // <-- LOCAL TRAP HANDLER
+        "csrr %[cause], mcause\n\t"            // 7. read exception cause
+        "li   %[taken], 1\n\t"                 // 8. signal taken trap
+
+        "2:\n\t"                               // <-- RESET & END
+        "csrw mtvec, %[old_vec]\n\t"           // 9. restore old BSP mtvec
+
+        : [old_vec] "=&r" (old_mtvec),
+          [h_addr]  "=&r" (handler_addr),
+          [cause]   "+r"  (actual_cause),
+          [taken]   "+r"  (trap_taken)
+        : [addr]    "r"   (misaligned_addr)
+        : "memory"
+    );
+
+    // --- Self-Checking ---
+    if (trap_taken == 1U && actual_cause == 4U) {
+        printf("\nLR.W (MISALIGNED): PASSED\n");
+    } else {
+        printf("\nLR.W (MISALIGNED): FAILED\n");
+        printf("Trap taken: %lu (Expected: 1)\n", (unsigned long)trap_taken);
+        printf("Actual mcause: %lu (Expected mcause: 4)\n", (unsigned long)actual_cause);
+        test_failed = 1;
+    }
+
+    // --- 9) TEST SC.W (MISALIGNED) ---
+    //
+    // Syntax: lr.w rd, (rs1_aligned)
+    //         sc.w rd, rs2, (rs1_misaligned)
+    //
+    // Description:
+    // An aligned lr.w first acquires a valid reservation so that the subsequent sc.w is evaluated
+    // with an active reservation set. Executing sc.w on a non-word-aligned address must raise a
+    // Store/AMO Address Misaligned exception (mcause = 6) and leave memory untouched.
+
+    misaligned_buffer[0] = 0;
+    misaligned_buffer[1] = 0;
+    actual_cause         = 0xFFFFFFFFU; // sentinel value
+    trap_taken           = 0U;
+    int32_t store_val_mis = 0x12345678;
+
+    __asm__ volatile (
+        "la   %[h_addr], 1f\n\t"               // 1. compute the address of local handler
+        "andi %[h_addr], %[h_addr], -4\n\t"    // 2. force MODE = 00 (direct mode)
+        "csrr %[old_vec], mtvec\n\t"           // 3. save old mtvec
+        "csrw mtvec, %[h_addr]\n\t"            // 4. set new mtvec (will not be truncated)
+
+        "lr.w zero, (%[aligned_addr])\n\t"     // 5. acquire valid reservation on aligned word
+        "sc.w zero, %[val], (%[mis_addr])\n\t" // 6. misaligned sc.w (MUST generate trap, mcause = 6)
+        "j 2f\n\t"                             // 7. skip handler if NOT trap
+
+        ".balign 256\n\t"                      // <-- needed hardware alignment
+        "1:\n\t"                               // <-- LOCAL TRAP HANDLER
+        "csrr %[cause], mcause\n\t"            // 8. read exception cause
+        "li   %[taken], 1\n\t"                 // 9. signal taken trap
+
+        "2:\n\t"                               // <-- RESET & END
+        "csrw mtvec, %[old_vec]\n\t"           // 10. restore old BSP mtvec
+
+        : [old_vec]      "=&r" (old_mtvec),
+          [h_addr]       "=&r" (handler_addr),
+          [cause]        "+r"  (actual_cause),
+          [taken]        "+r"  (trap_taken)
+        : [val]          "r"   (store_val_mis),
+          [aligned_addr] "r"   (&misaligned_buffer[0]),
+          [mis_addr]     "r"   (misaligned_addr)
+        : "memory"
+    );
+
+    // --- Self-Checking ---
+    if (trap_taken == 1U && actual_cause == 6U &&
+        misaligned_buffer[0] == 0U && misaligned_buffer[1] == 0U) {
+        printf("\nSC.W (MISALIGNED): PASSED\n");
+    } else {
+        printf("\nSC.W (MISALIGNED): FAILED\n");
+        printf("Trap taken: %lu (Expected: 1)\n", (unsigned long)trap_taken);
+        printf("Actual mcause: %lu (Expected mcause: 6)\n", (unsigned long)actual_cause);
+        printf("Buffer contents: [0]=0x%08lX, [1]=0x%08lX (Expected: 0x00000000)\n",
+               (unsigned long)misaligned_buffer[0], (unsigned long)misaligned_buffer[1]);
+        test_failed = 1;
+    }
+
+    ////////////////////////////////////
+    //                                //
+    //  REGISTER-SPECIFIC EDGE CASES  //
+    //                                //
+    ////////////////////////////////////
+
+    printf("\n===== REGISTER-SPECIFIC EDGE CASES =====\n");
+
+    // ----- NOTE -----
+    // Destination in x0 (rd = x0) for both lr.w and sc.w is already covered in Test 7 (LR_SC_X0.W).
+    // Since rs2 must be '0 for lr.w, the cases where RS2=RD and RS2=RS1=RD are tested on sc.w only.
+    // ----------------
+
+    // --- 10) TEST SC.W WITH X0 OPERAND (RS2 = X0) ---
+    //
+    // Syntax: lr.w rd, (rs1)
+    //         sc.w rd, zero, (rs1)
+    //
+    // Description:
+    // using hardcoded 'zero' (x0) as rs2 in sc.w;
+    // lr.w acquires the reservation and loads 42, then sc.w conditionally writes 0 into memory
+    mem_rs2_x0 = 42;
+    loaded_val = 0;
+    sc_status  = -1;
+
+    __asm__ volatile (
+        "lr.w %0, (%2)\n\t"
+        "sc.w %1, zero, (%2)"
+        : "=&r" (loaded_val), "=&r" (sc_status)  // %0: rd (lr.w), %1: rd (sc.w)
+        : "r" (&mem_rs2_x0)                      // %2: rs1 (address)
+        : "memory"
+    );
+
+    // --- Self-Checking ---
+    if (loaded_val == 42 && sc_status == 0 && mem_rs2_x0 == 0) {
+        printf("\nSC.W (RS2 = X0): PASSED\n");
+    } else {
+        printf("\nSC.W (RS2 = X0): FAILED\n");
+        printf("Expected: loaded_val=42, sc_status=0, memory_data=0\n");
+        printf("Actual:   loaded_val=%ld, sc_status=%ld, memory_data=%ld\n",
+               (long)loaded_val, (long)sc_status, (long)mem_rs2_x0);
+        test_failed = 1;
+    }
+
+    // --- 11) TEST SC.W DESTINATION-OPERAND ALIASING (RD == RS2) ---
+    //
+    // Syntax: lr.w rd_lr, (rs1)
+    //         sc.w rd_sc, rd_sc, (rs1)
+    //
+    // Description:
+    // '%1' is used both as source data (rs2) and status destination (rd) in sc.w;
+    // sc.w must write 25 into memory before overwriting the shared register with status 0
+    mem_rd_rs2 = 100;
+    loaded_val = 0;
+    int32_t shared_rd_rs2 = 25; // is both 'rs2' on input and 'rd' (sc_status) on output
+
+    __asm__ volatile (
+        "lr.w %0, (%2)\n\t"
+        "sc.w %1, %1, (%2)"
+        : "=&r" (loaded_val), "+&r" (shared_rd_rs2) // %0: rd (lr.w), %1: shared rd/rs2 (sc.w)
+        : "r" (&mem_rd_rs2)                         // %2: rs1 (address)
+        : "memory"
+    );
+
+    // --- Self-Checking ---
+    if (loaded_val == 100 && shared_rd_rs2 == 0 && mem_rd_rs2 == 25) {
+        printf("\nSC.W (RD == RS2): PASSED\n");
+    } else {
+        printf("\nSC.W (RD == RS2): FAILED\n");
+        printf("Expected: loaded_val=100, sc_status=0, memory_data=25\n");
+        printf("Actual:   loaded_val=%ld, sc_status=%ld, memory_data=%ld\n",
+               (long)loaded_val, (long)shared_rd_rs2, (long)mem_rd_rs2);
+        test_failed = 1;
+    }
+
+    // --- 12) TEST LR.W DESTINATION-ADDRESS ALIASING (RD == RS1) ---
+    //
+    // Syntax: lr.w rd, (rd)
+    //         sc.w rd_sc, rs2, (rs1)
+    //
+    // Description:
+    // the same register holds the address 'rs1' on input and receives the loaded value 'rd' on output;
+    // a subsequent sc.w confirms the reservation was properly registered on '&mem_rd_rs1_lr'
+    mem_rd_rs1_lr = 200;
+    int32_t *shared_rd_rs1_lr = (int32_t *)&mem_rd_rs1_lr; // is both pointer 'rs1' and 'rd' in lr.w
+    int32_t val_sc_check = 250;
+    sc_status = -1;
+
+    __asm__ volatile (
+        "lr.w %0, (%0)\n\t"
+        "sc.w %1, %2, (%3)"
+        : "+&r" (shared_rd_rs1_lr), "=&r" (sc_status)       // %0: shared rd/rs1 (lr.w), %1: sc_status
+        : "r" (val_sc_check), "r" (&mem_rd_rs1_lr)          // %2: rs2 (sc.w), %3: addr (sc.w)
+        : "memory"
+    );
+
+    // --- Self-Checking ---
+    // pointer register gets overwritten with loaded data, making a cast to check it
+    if ((int32_t)shared_rd_rs1_lr == 200 && sc_status == 0 && mem_rd_rs1_lr == 250) {
+        printf("\nLR.W (RD == RS1): PASSED\n");
+    } else {
+        printf("\nLR.W (RD == RS1): FAILED\n");
+        printf("Expected: loaded_val=200, sc_status=0, memory_data=250\n");
+        printf("Actual:   loaded_val=%ld, sc_status=%ld, memory_data=%ld\n",
+               (long)shared_rd_rs1_lr, (long)sc_status, (long)mem_rd_rs1_lr);
+        test_failed = 1;
+    }
+
+    // --- 13) TEST SC.W DESTINATION-ADDRESS ALIASING (RD == RS1) ---
+    //
+    // Syntax: lr.w rd_lr, (rs1)
+    //         sc.w rs1, rs2, (rs1)
+    //
+    // Description:
+    // the address register 'rs1' is overwritten by 'rd' (sc_status = 0) after sc.w completes
+    mem_rd_rs1_sc = 300;
+    int32_t *shared_rd_rs1_sc = (int32_t *)&mem_rd_rs1_sc; // is both pointer 'rs1' and 'rd' in sc.w
+    int32_t val_rs2 = 350;
+    loaded_val = 0;
+
+    __asm__ volatile (
+        "lr.w %0, (%1)\n\t"
+        "sc.w %1, %2, (%1)"
+        : "=&r" (loaded_val), "+&r" (shared_rd_rs1_sc)      // %0: rd (lr.w), %1: shared rd/rs1 (sc.w)
+        : "r" (val_rs2)                                     // %2: rs2 (sc.w)
+        : "memory"
+    );
+
+    // --- Self-Checking ---
+    if (loaded_val == 300 && (int32_t)shared_rd_rs1_sc == 0 && mem_rd_rs1_sc == 350) {
+        printf("\nSC.W (RD == RS1): PASSED\n");
+    } else {
+        printf("\nSC.W (RD == RS1): FAILED\n");
+        printf("Expected: loaded_val=300, sc_status=0, memory_data=350\n");
+        printf("Actual:   loaded_val=%ld, sc_status=%ld, memory_data=%ld\n",
+               (long)loaded_val, (long)shared_rd_rs1_sc, (long)mem_rd_rs1_sc);
+        test_failed = 1;
+    }
+
+    // --- 14) TEST SC.W TOTAL ALIASING (RD == RS1 == RS2) ---
+    //
+    // Syntax: lr.w rd_lr, (shared)
+    //         sc.w shared, shared, (shared)
+    //
+    // Description:
+    // single register for everything in sc.w:
+    // the memory address itself becomes the data written to memory,
+    // and the shared register is overwritten with sc_status (0)
+    mem_all_alias = 999;
+    int32_t *shared_all = (int32_t *)&mem_all_alias;
+    int32_t expected_addr = (int32_t)&mem_all_alias;
+    loaded_val = 0;
+
+    __asm__ volatile (
+        "lr.w %0, (%1)\n\t"
+        "sc.w %1, %1, (%1)"
+        : "=&r" (loaded_val), "+&r" (shared_all)            // %0: rd (lr.w), %1: shared rd/rs1/rs2 (sc.w)
+        :
+        : "memory"
+    );
+
+    // --- Self-Checking ---
+    if (loaded_val == 999 && (int32_t)shared_all == 0 && mem_all_alias == expected_addr) {
+        printf("\nSC.W (RD == RS1 == RS2): PASSED\n");
+    } else {
+        printf("\nSC.W (RD == RS1 == RS2): FAILED\n");
+        printf("Expected: loaded_val=999, sc_status=0, memory_data=0x%08lX\n",
+               (unsigned long)expected_addr);
+        printf("Actual:   loaded_val=%ld, sc_status=%ld, memory_data=0x%08lX\n",
+               (long)loaded_val, (long)shared_all, (unsigned long)mem_all_alias);
+        test_failed = 1;
+    }
+
+    ///////////////////////////
+    //                       //
+    //  FINAL RESULT REPORT  //
+    //                       //
+    ///////////////////////////
+
+    printf("\n===== FINAL RESULT REPORT =====\n");
+
     if (test_failed) {
-        printf("\nZALRSC_INSTR_TEST: FAILED\n");
+        printf("\nZALRSC_INSTR_TEST: FAILED\n\n");
         return EXIT_FAILURE;
     } else {
-        printf("\nZALRSC_INSTR_TEST: PASSED\n");
+        printf("\nZALRSC_INSTR_TEST: PASSED\n\n");
         return EXIT_SUCCESS;
     }
 }
