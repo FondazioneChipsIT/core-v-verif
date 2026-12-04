@@ -1,0 +1,5 @@
+name: zalrsc_conflict_test
+uvm_test: uvmt_$(CV_CORE_LC)_firmware_test_c
+description: >
+  Self-checking test for atomic instructions belonging to the RV32A Zalrsc Extension,
+  focused on conflicting OBI transactions between a core and a conflict_agent.
